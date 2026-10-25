@@ -1,20 +1,57 @@
 [project]
 name = "pyrasp"
-version = "0.10.1"
+version = "0.10.2"
 authors = [
     { name = "Renaud Bidou", email = "renaud@paracyberbellum.io" }
 ]
 description = "Python RASP"
 readme = "README.md"
 license = { file = "LICENSE" }
-requires-python = ">=3.7"
-keywords = [ "rasp", "web application", "security", "xss", "sql injection", "waf", "dlp", "mcp", "llm", "prompt injection", "ai", "machine learning" ]
+requires-python = ">=3.10"
+keywords = [
+    "rasp", "runtime application self-protection", "application security", "appsec",
+    "runtime security",
+
+    "xss", "sql injection", "command injection", "path traversal", "ssrf",
+    "owasp", "web application firewall",
+
+    "dlp", "data leak prevention", "pii",
+
+    "mcp", "mcp server", "fastmcp", "ai security", "llm security",
+    "prompt injection", "agentic ai",
+
+    "flask", "fastapi", "django", "aiohttp", "wsgi", "asgi",
+    "middleware", "serverless", "azure functions", "google cloud functions",
+
+    "zero trust", "machine learning", "ai", "llm"
+]
 classifiers = [
   "Development Status :: 4 - Beta",
-  "Programming Language :: Python",
+
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "Intended Audience :: Information Technology",
+
+  "Operating System :: OS Independent",
+  "Environment :: Web Environment",
+
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+
   "Framework :: Flask",
   "Framework :: Django",
-  "Framework :: FastAPI" 
+  "Framework :: FastAPI",
+  "Framework :: aiohttp",
+  "Framework :: AsyncIO",
+
+  "Topic :: Security",
+  "Topic :: Internet :: WWW/HTTP",
+  "Topic :: Internet :: WWW/HTTP :: WSGI :: Middleware",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Topic :: System :: Monitoring"
 ]
 dependencies = [
   "scikit-learn==1.6.0",

@@ -1,3 +1,14 @@
+# 0.10.2
+
+## Improvements
+- Improved DLP performances (up to 18x faster on 1MB data)
+- Async Geo IP and result caching
+- Improved AI-based detection performances via batch processing and score caching (up to 500x faster... man, we just killed the game)
+- Improved detection reliability in Referer header
+
+## Bug fix
+- Fixed a nasty false positive in SQL injection detection engine
+
 # 0.10.1
 
 ## Improvements

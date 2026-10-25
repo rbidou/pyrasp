@@ -2,9 +2,9 @@
 # VERSION
 #
 
-DATA_VERSION = '0.10.1'
+DATA_VERSION = '0.10.2'
 XSS_MODEL_VERSION = '3.2.0'
-SQLI_MODEL_VERSION = '3.2.0'
+SQLI_MODEL_VERSION = '3.3.0'
 PROMPT_MODEL_VERSION = '1.1.0'
 
 #
@@ -119,7 +119,9 @@ DLP_PATTERNS = {
     'phone': [ r'(011|00|\+)((?:9[679]|8[035789]|6[789]|5[90]|42|3[578]|2[1-689])|9[0-58]|8[1246]|6[0-6]|5[1-8]|4[013-9]|3[0-469]|2[70]|7|1)(?:\W*\d){0,13}\d' ],
     'cc': [ r'(?:4[0-9]{12}(?:[0-9]{3})?|(?:5[1-5][0-9]{2}|222[1-9]|22[3-9][0-9]|2[3-6][0-9]{2}|27[01][0-9]|2720)[0-9]{12}|3[47][0-9]{13})' ],
     'key': [ r'-----BEGIN\s(?:RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED)?\s?PRIVATE KEY(?:\sBLOCK)?-----' ],
-    'hash': [ r'(?:[a-f0-9]{128}|[a-f0-9]{96}|[a-f0-9]{64}|[a-f0-9]{56}|[a-f0-9]{40}|[a-f0-9]{32})' ], # MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512
+    # MD5, SHA-1, SHA-224, SHA-256, SHA-384, SHA-512: any longer hex run contains a 32 characters one,
+    # so a single bounded run detects the same values as the former 6 lengths alternation
+    'hash': [ r'[a-f0-9]{32,128}' ],
     'windows': [
         r'(\$NT\$)?[a-f0-9]{32}$', # NTLM
         r'([^\\\/:*?\"<>|]{1,20}:)?[a-f0-9]{32}(:[^\\\/:*?\"<>|]{1,20})?', # Domain Cached
@@ -141,7 +143,7 @@ DLP_PATTERNS = {
         r'DefaultEndpointsProtocol=https?;AccountName=[A-Za-z0-9]+;AccountKey=([A-Za-z0-9+/=]{86,88})',
         # azure-ad-client-secret  [medium]
         r"""(?i)client[_\-]?secret["']?\s*[:=]\s*["']?([A-Za-z0-9~._\-]{34,40})\b""",
-        # gcp-api-key  [high]
+        # gcp-api-key / google-gemini-key  [high]
         r'\b(AIza[0-9A-Za-z_\-]{35})\b',
         # gcp-oauth-client-id  [high]
         r'\b([0-9]+-[a-z0-9_]{32}\.apps\.googleusercontent\.com)\b',
@@ -168,10 +170,39 @@ DLP_PATTERNS = {
         # anthropic-key  [high]
         r'\b(sk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_\-]{93}AA)\b',
         # huggingface-token  [high]
-        r'\b(hf_[A-Za-z0-9]{34,})\b',
-        # google-gemini-key  [high]
-        r'\b(AIza[0-9A-Za-z_\-]{35})\b'
+        r'\b(hf_[A-Za-z0-9]{34,})\b'
     ]
+}
+
+# DLP categories matched case-sensitively: their patterns set (?i) inline where needed
+DLP_CASE_SENSITIVE = [ 'api' ]
+
+# DLP categories skipped when the content holds no run of 32 hex characters, as all their patterns need one
+DLP_HEX_GATED = [ 'hash', 'windows' ]
+DLP_HEX_GATE = r'[0-9a-fA-F-]{32}'
+
+# Lowercase literals of which at least one must appear in the lowercased content for a pattern
+# to be able to match: the regular expression is skipped otherwise. Patterns not listed always run.
+DLP_LITERALS = {
+    r'-----BEGIN\s(?:RSA|DSA|EC|OPENSSH|PGP|ENCRYPTED)?\s?PRIVATE KEY(?:\sBLOCK)?-----': ( 'private key', ),
+    r'\b((?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16})\b': ( 'a3t', 'akia', 'asia', 'abia', 'acca' ),
+    r"""(?i)aws[_\-\.]?(?:secret|sec)[_\-\.]?(?:access)?[_\-\.]?key["']?\s*[:=]\s*["']?([A-Za-z0-9/+=]{40})""": ( 'aws', ),
+    r'DefaultEndpointsProtocol=https?;AccountName=[A-Za-z0-9]+;AccountKey=([A-Za-z0-9+/=]{86,88})': ( 'accountkey=', ),
+    r"""(?i)client[_\-]?secret["']?\s*[:=]\s*["']?([A-Za-z0-9~._\-]{34,40})\b""": ( 'client_secret', 'client-secret', 'clientsecret' ),
+    r'\b(AIza[0-9A-Za-z_\-]{35})\b': ( 'aiza', ),
+    r'\b([0-9]+-[a-z0-9_]{32}\.apps\.googleusercontent\.com)\b': ( '.apps.googleusercontent.com', ),
+    r'"type"\s*:\s*"service_account"[\s\S]{0,400}?"private_key"\s*:\s*"-----BEGIN': ( 'service_account', ),
+    r'\b(gh[pousr]_[A-Za-z0-9]{36})\b': ( 'ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_' ),
+    r'\b(github_pat_[A-Za-z0-9]{22}_[A-Za-z0-9]{59})\b': ( 'github_pat_', ),
+    r"""(?i)github[_\-]?(?:client[_\-]?)?secret["']?\s*[:=]\s*["']?([a-f0-9]{40})\b""": ( 'github', ),
+    r'\b(gl(?:pat|dt|rt|soat|ptt|oas)-[A-Za-z0-9_\-]{20,50})\b': ( 'glpat-', 'gldt-', 'glrt-', 'glsoat-', 'glptt-', 'gloas-' ),
+    r'\b(npm_[A-Za-z0-9]{36})\b': ( 'npm_', ),
+    r'\b(pypi-AgEIcHlwaS5vcmc[A-Za-z0-9_\-]{50,})': ( 'pypi-', ),
+    r'\b(dckr_pat_[A-Za-z0-9_\-]{27})\b': ( 'dckr_pat_', ),
+    r'\b(sk-(?:proj|svcacct|admin)?-?[A-Za-z0-9_\-]{20,}T3BlbkFJ[A-Za-z0-9_\-]{20,})\b': ( 't3blbkfj', ),
+    r'\b(sk-[A-Za-z0-9]{48})\b': ( 'sk-', ),
+    r'\b(sk-ant-(?:api|admin)[0-9]{2}-[A-Za-z0-9_\-]{93}AA)\b': ( 'sk-ant-', ),
+    r'\b(hf_[A-Za-z0-9]{34,})\b': ( 'hf_', ),
 }
 
 B64_PATTERN = r'^(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$'
@@ -298,7 +329,13 @@ DEFAULT_CONFIG = {
 
     'CHARS_CYRILLIC': False,
     'CHARS_INVISIBLE': False,
-    'CHARS_NONPRINTABLE': False
+    'CHARS_NONPRINTABLE': False,
+
+    # Machine learning checks: scores cache (per model, set at startup) and batches
+    'ML_CACHE_SIZE': 10000,         # entries per model, 0 disables the cache
+    'ML_CACHE_MAX_LENGTH': 1024,    # longer values are scored but not cached
+    'ML_BATCH_SIZE': 256,           # XSS / SQLi values scored per model call
+    'PROMPT_BATCH_SIZE': 32         # prompt injection values per model call
 }
 
 #

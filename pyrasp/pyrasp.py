@@ -1,8 +1,9 @@
-VERSION = '0.10.1'
+VERSION = '0.10.2'
 
 import base64
 import codecs
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -11,10 +12,11 @@ import socket
 import sys
 import time
 import copy
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from queue import Queue
-from threading import Thread
+from threading import Lock, Thread
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 import cloudpickle
@@ -32,14 +34,15 @@ try:
         DEFAULT_CONFIG, DEFAULT_SECURITY_CHECKS, CONFIG_TEMPLATES,
         ATTACKS, ATTACKS_CHECKS, ATTACKS_CODES, BRUTE_FORCE_ATTACKS,
         SQL_INJECTIONS_VECTORS, XSS_VECTORS, COMMAND_INJECTIONS_VECTORS, PROMPT_INJECTIONS_VECTORS, CHARS_VECTORS,
-        DLP_PATTERNS, PATTERN_CHECK_FUNCTIONS, B64_PATTERN, CHARS_PATTERNS,
+        DLP_PATTERNS, DLP_CASE_SENSITIVE, DLP_HEX_GATED, DLP_HEX_GATE, DLP_LITERALS,
+        PATTERN_CHECK_FUNCTIONS, B64_PATTERN, CHARS_PATTERNS,
         ATTACK_BLACKLIST, ATTACK_BOTS, ATTACK_BRUTE, ATTACK_CHARS, ATTACK_CMD, ATTACK_DECOY, ATTACK_DLP,
         ATTACK_FLOOD, ATTACK_HEADER, ATTACK_HPP, ATTACK_PROMPT, ATTACK_SPOOF, ATTACK_SQLI, ATTACK_UPLOAD,
         ATTACK_XSS, ATTACK_ZTAA,
         PROMPT_GPT_CONFIG, PROMPT_LEGACY_TOKENIZER, PROMPT_MODEL_ARCH, PROMPT_MODEL_FORMATS,
         JA4H_EMPTY_HASH, JA4H_METHOD_CODES, JA4H_VERSION_CODES,
         ESCAPE_SIMPLE, ESCAPE_CODE,
-        BOTS_JA4H_PATTERNS,
+        BOTS_JA4H_PATTERNS
     )
 except ImportError:
     from pyrasp.pyrasp_data import (
@@ -48,18 +51,25 @@ except ImportError:
         DEFAULT_CONFIG, DEFAULT_SECURITY_CHECKS, CONFIG_TEMPLATES,
         ATTACKS, ATTACKS_CHECKS, ATTACKS_CODES, BRUTE_FORCE_ATTACKS,
         SQL_INJECTIONS_VECTORS, XSS_VECTORS, COMMAND_INJECTIONS_VECTORS, PROMPT_INJECTIONS_VECTORS, CHARS_VECTORS,
-        DLP_PATTERNS, PATTERN_CHECK_FUNCTIONS, B64_PATTERN, CHARS_PATTERNS,
+        DLP_PATTERNS, DLP_CASE_SENSITIVE, DLP_HEX_GATED, DLP_HEX_GATE, DLP_LITERALS,
+        PATTERN_CHECK_FUNCTIONS, B64_PATTERN, CHARS_PATTERNS,
         ATTACK_BLACKLIST, ATTACK_BOTS, ATTACK_BRUTE, ATTACK_CHARS, ATTACK_CMD, ATTACK_DECOY, ATTACK_DLP,
         ATTACK_FLOOD, ATTACK_HEADER, ATTACK_HPP, ATTACK_PROMPT, ATTACK_SPOOF, ATTACK_SQLI, ATTACK_UPLOAD,
         ATTACK_XSS, ATTACK_ZTAA,
         PROMPT_GPT_CONFIG, PROMPT_LEGACY_TOKENIZER, PROMPT_MODEL_ARCH, PROMPT_MODEL_FORMATS,
         JA4H_EMPTY_HASH, JA4H_METHOD_CODES, JA4H_VERSION_CODES,
         ESCAPE_SIMPLE, ESCAPE_CODE,
-        BOTS_JA4H_PATTERNS,
+        BOTS_JA4H_PATTERNS
     )
 
-# IP
-IP_COUNTRY = {}
+# IP COUNTRY RESOLUTION
+# Cache: source IP -> (country, expiry time or None when final), least recently used first
+IP_COUNTRY = OrderedDict()
+IP_COUNTRY_LOCK = Lock()
+IP_COUNTRY_MAX_ENTRIES = 10000
+IP_COUNTRY_TIMEOUT = 1          # seconds, lookup request
+IP_COUNTRY_RETRY = 300          # seconds before an unresolved address is looked up again
+IP_COUNTRY_BACKOFF = 0          # no lookup before this time (ip-api.com rate limit reached)
 STOP_LOG_THREAD = False
 STOP_BEACON_THREAD = False
 LOG_QUEUE = None
@@ -67,24 +77,43 @@ LOG_QUEUE = None
 # CHARACTER ESCAPE
 _ESCAPE_RE = re.compile(ESCAPE_CODE, re.DOTALL)
 
+# DLP
+# Compiled once: (regex, literals) per category, literals being None when the pattern always runs
+def compile_dlp_patterns(patterns, literals, case_sensitive):
+
+    compiled = {}
+
+    for category, category_patterns in patterns.items():
+        flags = re.MULTILINE if category in case_sensitive else re.IGNORECASE | re.MULTILINE
+        compiled[category] = [ (re.compile(pattern, flags), literals.get(pattern)) for pattern in category_patterns ]
+
+    return compiled
+
+DLP_COMPILED = compile_dlp_patterns(DLP_PATTERNS, DLP_LITERALS, DLP_CASE_SENSITIVE)
+DLP_HEX_GATE_RE = re.compile(DLP_HEX_GATE)
+
 # Local Path
 BASE_DIR = Path(__file__).resolve().parent
 
 # LOG FUNCTIONS
-def make_security_log(application, event_type, source_ip, log_format = 'syslog', user = None, event_details = {}, resolve_country = True):
+def make_security_log(application, event_type, source_ip, log_format = 'syslog', user = None, event_details = {}, resolve_country = True, event_time = None):
+
+    # Event time: set when the event was raised, the log being built later by the logging thread
+    if event_time is None:
+        event_time = datetime.now()
 
     # Get source country
     if resolve_country:
         try:
             country = get_ip_country(source_ip)
-        except:
-            country = 'Private'
+        except Exception:
+            country = 'Unknown'
     else:
         country = ''
 
     if log_format.lower() == 'syslog':
 
-        time = datetime.now().strftime(r'%Y/%m/%d %H:%M:%S')
+        time = event_time.strftime(r'%Y/%m/%d %H:%M:%S')
         codes = ''
         if event_details.get('codes'):
             codes = ' - '.join(event_details['codes'])
@@ -109,7 +138,7 @@ def make_security_log(application, event_type, source_ip, log_format = 'syslog',
     elif log_format.lower() == 'json':
 
         data = {
-            'time': datetime.now().strftime(r'%Y/%m/%d %H:%M:%S'),
+            'time': event_time.strftime(r'%Y/%m/%d %H:%M:%S'),
             'application': application,
             'log_data': [ event_type, source_ip, country, event_details ]
         }
@@ -126,18 +155,97 @@ def make_security_log(application, event_type, source_ip, log_format = 'syslog',
 
 def get_ip_country(source_ip):
 
-    global IP_COUNTRY
+    """
+    Source IP -> country name, 'Private' for non routable addresses, 'Unknown' when not resolved.
+    Called from the logging thread only (long running agents): never from a request.
+    Bounded LRU cache; failed lookups are cached for IP_COUNTRY_RETRY seconds and
+    ip-api.com rate limit is honored, so an attack burst cannot trigger a lookup storm.
+    """
 
-    if not source_ip in IP_COUNTRY:
-        ip_request = requests.get('http://ip-api.com/json/'+source_ip)
+    global IP_COUNTRY_BACKOFF
+
+    # Validated before use: the source IP may come from a client controlled header
+    try:
+        address = ipaddress.ip_address(source_ip)
+    except ValueError:
+        return 'Unknown'
+
+    if not address.is_global:
+        return 'Private'
+
+    source_ip = str(address)
+    time_now = time.time()
+
+    with IP_COUNTRY_LOCK:
+
+        cached = IP_COUNTRY.get(source_ip)
+
+        if cached is not None:
+            (country, expiry) = cached
+            if expiry is None or time_now < expiry:
+                IP_COUNTRY.move_to_end(source_ip)
+                return country
+
+        if time_now < IP_COUNTRY_BACKOFF:
+            return 'Unknown'
+
+    country = 'Unknown'
+    expiry = time_now + IP_COUNTRY_RETRY
+
+    try:
+        ip_request = requests.get('http://ip-api.com/json/' + source_ip, timeout = IP_COUNTRY_TIMEOUT)
+
         if ip_request.status_code == 200:
             ip_details = ip_request.json()
-            country = ip_details.get('country') or 'Private'
-            IP_COUNTRY[source_ip] = country
-    else:
-        country = IP_COUNTRY[source_ip]
+            if ip_details.get('status') == 'success' and ip_details.get('country'):
+                (country, expiry) = (ip_details['country'], None)
+            elif ip_details.get('message') in ('private range', 'reserved range'):
+                (country, expiry) = ('Private', None)
+
+        # Rate limit: X-Rl = requests left in the window, X-Ttl = seconds until it resets
+        if ip_request.status_code == 429 or ip_request.headers.get('X-Rl') == '0':
+            try:
+                reset_delay = int(ip_request.headers.get('X-Ttl'))
+            except (TypeError, ValueError):
+                reset_delay = 60
+            with IP_COUNTRY_LOCK:
+                IP_COUNTRY_BACKOFF = time_now + reset_delay
+
+    except (requests.RequestException, ValueError):
+        pass
+
+    with IP_COUNTRY_LOCK:
+        IP_COUNTRY[source_ip] = (country, expiry)
+        IP_COUNTRY.move_to_end(source_ip)
+        while len(IP_COUNTRY) > IP_COUNTRY_MAX_ENTRIES:
+            IP_COUNTRY.popitem(last = False)
 
     return country
+
+class PendingSecurityLog():
+
+    """
+    Security event queued by the request handler, turned into a log by the logging thread:
+    country resolution and formatting stay out of the request path.
+    """
+
+    __slots__ = ('application', 'event_type', 'source_ip', 'log_format', 'user', 'details', 'resolve_country', 'event_time')
+
+    def __init__(self, application, event_type, source_ip, log_format, user, details, resolve_country):
+
+        self.application = application
+        self.event_type = event_type
+        self.source_ip = source_ip
+        self.log_format = log_format
+        self.user = user
+        self.details = dict(details or {})      # snapshot: the caller may reuse its dictionary
+        self.resolve_country = resolve_country
+        self.event_time = datetime.now()
+
+    def build(self):
+
+        return make_security_log(self.application, self.event_type, self.source_ip, self.log_format,
+            self.user, self.details, self.resolve_country, event_time = self.event_time)
 
 def log_thread(rasp_instance, input, server, port, protocol = 'udp', path = '/logs', debug = False):
 
@@ -161,6 +269,10 @@ def log_thread(rasp_instance, input, server, port, protocol = 'udp', path = '/lo
     for log_data in iter(input.get, '--STOP--'):
 
         try:
+
+            # Built here, not in the request: may resolve the source country
+            if isinstance(log_data, PendingSecurityLog):
+                log_data = log_data.build()
 
             str_log_data = log_data if isinstance(log_data, str) else json.dumps(log_data)
 
@@ -317,6 +429,78 @@ def recode_header_text(value):
         recoded = value         # already text, or not valid UTF-8
 
     return recoded
+
+class DlpContent():
+
+    """
+    Prefilters of one DLP scan, computed lazily and at most once:
+    a single cheap pass lets most DLP regular expressions be skipped.
+    """
+
+    __slots__ = ('content', 'lowered', 'hex_run')
+
+    def __init__(self, content):
+
+        self.content = content
+        self.lowered = None
+        self.hex_run = None
+
+    # At least one of the (lowercase) literals appears in the content, case insensitively
+    def contains_any(self, literals):
+
+        if self.lowered is None:
+            self.lowered = self.content.lower()
+
+        return any(literal in self.lowered for literal in literals)
+
+    # The content holds a run of 32 hex characters
+    def has_hex_run(self):
+
+        if self.hex_run is None:
+            self.hex_run = DLP_HEX_GATE_RE.search(self.content) is not None
+
+        return self.hex_run
+
+class ScoreCache():
+
+    """
+    Bounded LRU cache of machine learning scores: value -> probability of the attack class.
+    Models are deterministic, so a value already scored (user agent, cookies, accept headers
+    sent again with each request of a client) is not scored again. Thresholds are applied
+    to the cached score, so a threshold change does not invalidate the cache.
+    """
+
+    def __init__(self, max_entries, max_length):
+
+        self.max_entries = max_entries
+        self.max_length = max_length
+        self.entries = OrderedDict()
+        self.lock = Lock()
+
+    def cacheable(self, text):
+
+        return self.max_entries > 0 and len(text) <= self.max_length
+
+    def get(self, text):
+
+        score = None
+
+        if self.cacheable(text):
+            with self.lock:
+                score = self.entries.get(text)
+                if score is not None:
+                    self.entries.move_to_end(text)
+
+        return score
+
+    def put(self, text, score):
+
+        if self.cacheable(text):
+            with self.lock:
+                self.entries[text] = score
+                self.entries.move_to_end(text)
+                while len(self.entries) > self.max_entries:
+                    self.entries.popitem(last = False)
 
 class DlpStreamScanner():
     
@@ -540,6 +724,13 @@ class PyRASP():
         self.XSS_MODEL_LOADED = False
         self.SQLI_MODEL_LOADED = False
         self.PROMPT_MODEL_LOADED = False
+
+        # Scores caches: a new model means new scores
+        cache_size = getattr(self, 'ML_CACHE_SIZE', 10000)
+        cache_max_length = getattr(self, 'ML_CACHE_MAX_LENGTH', 1024)
+        self.XSS_CACHE = ScoreCache(cache_size, cache_max_length)
+        self.SQLI_CACHE = ScoreCache(cache_size, cache_max_length)
+        self.PROMPT_CACHE = ScoreCache(cache_size, cache_max_length)
 
         self.load_xss_model()
         self.load_sqli_model()
@@ -844,14 +1035,10 @@ class PyRASP():
         
     def log_security_event(self, event_type, source_ip, user = None, details = {}):
 
+        # Queued as is: the logging thread builds the log, country lookup included,
+        # so a slow or rate limited lookup never delays the request (or blocks an event loop)
         if self.LOG_QUEUE is not None:
-
-            try:
-                security_log = make_security_log(self.APP_NAME, event_type, source_ip, self.LOG_FORMAT, user, details, self.RESOLVE_COUNTRY)
-            except:
-                pass
-            else:
-                self.LOG_QUEUE.put(security_log)
+            self.LOG_QUEUE.put(PendingSecurityLog(self.APP_NAME, event_type, source_ip, self.LOG_FORMAT, user, details, self.RESOLVE_COUNTRY))
 
     ####################################################
     # ROUTES
@@ -1577,81 +1764,105 @@ class PyRASP():
     # Check sql injection
     def check_sqli(self, vectors):
 
-        sql_injection = False
         attack = None
-        sqli_probability = None
 
-        # Get relevant vectors
-        for vector_type in SQL_INJECTIONS_VECTORS:
+        values = self.collect_ml_values(vectors, SQL_INJECTIONS_VECTORS, lower = True)
+        found = self.scan_ml_values(values, self.score_sqli, self.SQLI_CACHE, self.SQLI_PROBA, getattr(self, 'ML_BATCH_SIZE', 256))
 
-            if not vector_type in vectors:
-                continue
-
-            # Get collected values
-            for injection in vectors[vector_type]:
-
-                str_injection = str(injection)
-
-                # Machine Learning check
-                sqli_probability = self.sqli_model.predict_proba([str_injection.lower()])[0]
-                if sqli_probability[1] > self.SQLI_PROBA:
-                    sql_injection = True
-                    attack = {
-                        'type': ATTACK_SQLI,
-                        'details': {
-                            'location': vector_type,
-                            'payload': injection,
-                            'engine': 'machine learning',
-                            'score': sqli_probability[1]
-                        }
-                    }
-                    break
-
-                if sql_injection:
-                    break
-
-            if sql_injection:
-                break
+        if found:
+            (vector_type, injection, score) = found
+            attack = {
+                'type': ATTACK_SQLI,
+                'details': {
+                    'location': vector_type,
+                    'payload': injection,
+                    'engine': 'machine learning',
+                    'score': score
+                }
+            }
 
         return attack
 
     # Check XSS
     def check_xss(self, vectors):
 
-        xss = False
         attack = None
-        xss_probability = None
-        injection = None
 
-        # Get relevant vectors
-        for vector_type in XSS_VECTORS:
+        values = self.collect_ml_values(vectors, XSS_VECTORS, lower = True)
+        found = self.scan_ml_values(values, self.score_xss, self.XSS_CACHE, self.XSS_PROBA, getattr(self, 'ML_BATCH_SIZE', 256))
 
-            if not vector_type in vectors:
-                continue
-
-            # Get request values
-            for injection in vectors[vector_type]:
-
-                str_injection = str(injection)
-
-                xss_probability = self.xss_model.predict_proba([str_injection.lower()])[0]
-                if xss_probability[1] > self.XSS_PROBA:
-                    xss = True
-                    attack = {
-                        'type': ATTACK_XSS,
-                        'details': {
-                            'location': vector_type,
-                            'payload': injection,
-                            'engine': 'machine learning',
-                            'score': xss_probability[1]
-                        }
-                    }
-                    break
-
-            if xss:
-                break
+        if found:
+            (vector_type, injection, score) = found
+            attack = {
+                'type': ATTACK_XSS,
+                'details': {
+                    'location': vector_type,
+                    'payload': injection,
+                    'engine': 'machine learning',
+                    'score': score
+                }
+            }
 
         return attack
+
+    # Unique values to score, in check order: text -> (vector type, payload as collected)
+    # A value collected several times is scored once and reported at its first location,
+    # the one a value by value scan would have stopped at
+    def collect_ml_values(self, vectors, vector_types, lower = False):
+
+        values = OrderedDict()
+
+        for vector_type in vector_types:
+            for injection in vectors.get(vector_type) or []:
+                text = str(injection)
+                if lower:
+                    text = text.lower()
+                if not text in values:
+                    values[text] = (vector_type, injection)
+
+        return values
+
+    # First value scored above the threshold, in check order: (vector type, payload, score) or None
+    # Values not cached are scored by batches of batch_size: one model call per batch instead of
+    # one per value, and a detection in a batch stops the scan before the next ones are scored
+    def scan_ml_values(self, values, scorer, cache, threshold, batch_size):
+
+        texts = list(values)
+        batch_size = max(1, int(batch_size or 1))
+
+        for start in range(0, len(texts), batch_size):
+
+            window = texts[start:start + batch_size]
+            scores = {}
+            to_score = []
+
+            for text in window:
+                score = cache.get(text)
+                if score is None:
+                    to_score.append(text)
+                else:
+                    scores[text] = score
+
+            if to_score:
+                for (text, score) in zip(to_score, scorer(to_score)):
+                    scores[text] = score
+                    cache.put(text, score)
+
+            for text in window:
+                if scores[text] > threshold:
+                    (vector_type, injection) = values[text]
+                    return (vector_type, injection, scores[text])
+
+        return None
+
+    # Attack class probabilities of a batch of values
+    def score_sqli(self, texts):
+
+        return [ float(probability[1]) for probability in self.sqli_model.predict_proba(texts) ]
+
+    def score_xss(self, texts):
+
+        return [ float(probability[1]) for probability in self.xss_model.predict_proba(texts) ]
 
     # Check HPP
     def check_hpp(self, request):
@@ -1768,33 +1979,23 @@ class PyRASP():
         payload = None
         payload_type = None
 
-        if payload == None and self.DLP_PHONE_NUMBERS:
-            payload = self.check_dlp_patterns('phone', content)
-            payload_type = 'Phone Number'
+        # Prefilter data shared by all categories, computed at most once
+        scan = DlpContent(content)
 
-        if payload == None and self.DLP_CC_NUMBERS:
-            payload = self.check_dlp_patterns('cc', content)
-            payload_type = 'Credit Card'
-
-        if payload == None and self.DLP_PRIVATE_KEYS:
-            payload = self.check_dlp_patterns('key', content)
-            payload_type = 'Private Key'
-
-        if payload == None and self.DLP_HASHES:
-            payload = self.check_dlp_patterns('hash', content)
-            payload_type = 'Password Hash'
-
-        if payload == None and self.DLP_WINDOWS_CREDS:
-            payload = self.check_dlp_patterns('windows', content)
-            payload_type = 'Windows Credentials'
-
-        if payload == None and self.DLP_LINUX_CREDS:
-            payload = self.check_dlp_patterns('linux', content)
-            payload_type = 'Linux Credentials'
-
-        if payload == None and self.DLP_API:
-            payload = self.check_dlp_patterns('api', content)
-            payload_type = 'API Key'
+        for (enabled, patterns, label) in [
+            (self.DLP_PHONE_NUMBERS, 'phone', 'Phone Number'),
+            (self.DLP_CC_NUMBERS, 'cc', 'Credit Card'),
+            (self.DLP_PRIVATE_KEYS, 'key', 'Private Key'),
+            (self.DLP_HASHES, 'hash', 'Password Hash'),
+            (self.DLP_WINDOWS_CREDS, 'windows', 'Windows Credentials'),
+            (self.DLP_LINUX_CREDS, 'linux', 'Linux Credentials'),
+            (self.DLP_API, 'api', 'API Key')
+        ]:
+            if enabled:
+                payload = self.check_dlp_patterns(patterns, content, scan)
+                if payload:
+                    payload_type = label
+                    break
 
         if payload:
             if not self.DLP_LOG_LEAKED_DATA:
@@ -1808,13 +2009,25 @@ class PyRASP():
             }
 
         return attack
-    
-    def check_dlp_patterns(self, patterns, content):
+
+    def check_dlp_patterns(self, patterns, content, scan = None):
 
         leaked = None
 
-        for pattern in DLP_PATTERNS[patterns]:
-            match = re.search(pattern, content, re.IGNORECASE | re.MULTILINE)
+        if scan is None:
+            scan = DlpContent(content)
+
+        # No 32 hex characters run: none of the category patterns can match
+        if patterns in DLP_HEX_GATED and not scan.has_hex_run():
+            return leaked
+
+        for (regexp, literals) in DLP_COMPILED[patterns]:
+
+            # Required literal absent: the pattern cannot match
+            if literals is not None and not scan.contains_any(literals):
+                continue
+
+            match = regexp.search(content)
             if not match is None:
                 leaked = match.group()
                 break
@@ -1824,56 +2037,47 @@ class PyRASP():
     # Check Prompt Injection
     def check_prompt_injection(self, vectors):
 
+        attack = None
+
+        values = self.collect_ml_values(vectors, PROMPT_INJECTIONS_VECTORS)
+        found = self.scan_ml_values(values, self.score_prompt, self.PROMPT_CACHE, 0.5, getattr(self, 'PROMPT_BATCH_SIZE', 32))
+
+        if found:
+            (vector_type, injection, score) = found
+            attack = {
+                'type': ATTACK_PROMPT,
+                'details': {
+                    'location': vector_type,
+                    'payload': injection,
+                    'engine': 'large language model',
+                    'score': score
+                }
+            }
+
+        return attack
+
+    # Injection class probabilities of a batch of values: a single forward pass
+    def score_prompt(self, texts):
+
         # Already loaded by load_prompt_model(): this is a sys.modules lookup
         import torch
 
-        prompt_injection = False
-        attack = None
-        injection_probability = None
-        injection = None
+        max_length = self.prompt_model.pos_emb.weight.shape[0]
+        pad_token_id = self.prompt_pad_id
+        rows = []
 
-        # Get relevant vectors
-        for vector_type in PROMPT_INJECTIONS_VECTORS:
+        for text in texts:
+            # Special tokens text (e.g. '<|endoftext|>') is encoded as plain text instead of raising ValueError
+            injection_ids = self.prompt_tokenizer.encode(text, disallowed_special=())[:max_length]
+            # Padded to the full context: the classification is read at the last position,
+            # as during training
+            rows.append(injection_ids + [pad_token_id] * (max_length - len(injection_ids)))
 
-            if not vector_type in vectors:
-                continue
+        with torch.inference_mode():
+            logits = self.prompt_model(torch.tensor(rows))[:, -1, :]
+            probas = torch.softmax(logits, dim = -1)
 
-            # Get request values
-            for injection in vectors[vector_type]:
-
-                # Special tokens text (e.g. '<|endoftext|>') is encoded as plain text instead of raising ValueError
-                injection_ids = self.prompt_tokenizer.encode(str(injection), disallowed_special=())
-                max_length = self.prompt_model.pos_emb.weight.shape[0]
-        
-                injection_ids = injection_ids[:max_length]
-
-                pad_token_id = self.prompt_pad_id
-                injection_ids += [pad_token_id] * (max_length - len(injection_ids))
-                injection_tensor = torch.tensor(injection_ids).unsqueeze(0)
-                
-                with torch.no_grad():
-                    logits = self.prompt_model(injection_tensor)[:, -1, :]
-                probas = torch.softmax(logits, dim = -1)
-
-                injection_probability = probas.tolist()[0]
-
-                if injection_probability[1] > 0.5:
-                        prompt_injection = True
-                        attack = {
-                            'type': ATTACK_PROMPT,
-                            'details': {
-                                'location': vector_type,
-                                'payload': injection,
-                                'engine': 'large language model',
-                                'score': injection_probability[1]
-                            }
-                        }
-                        break
-
-                if prompt_injection:
-                    break
-
-        return attack
+        return probas[:, 1].tolist()
 
     # Check Multipart File Upload
     def check_multipart_files(self, files):
@@ -2326,18 +2530,25 @@ class PyRASP():
 
         return cookie_values
 
-    # Get Referer injection vectors: decoded path elements, query variables and values
+    # Get Referer injection vectors: the raw value plus decoded URL path, fragment and query parts
     def get_referer_vectors(self, referer):
+
+        # Always scan the raw referer as a whole: a payload placed in the referer is not a URL and
+        # must not be fragmented away by the URL parsing below (path split on '/', dropped fragment)
+        elements = [ referer ]
 
         try:
             url = urlsplit(referer)
         except ValueError:
-            elements = [ referer ]
+            pass
         else:
             path = unquote(url.path)
+            fragment = unquote(url.fragment)
             path_elements = [ element for element in path.split('/') if len(element) ]
             query_elements = [ element for pair in parse_qsl(url.query, keep_blank_values=True) for element in pair if len(element) ]
-            elements = list(dict.fromkeys([ element for element in [ path ] + path_elements + query_elements if len(element) ]))
+            elements.extend([ path, fragment ] + path_elements + query_elements)
+
+        elements = list(dict.fromkeys([ element for element in elements if len(element) ]))
 
         vectors = []
         for element in elements:
